@@ -414,6 +414,7 @@ def generate_demo_data():
         ("RSP106", "Employee F", "Section Officer", "Group B", "employee.f@example.com", "9000000106"),
     ]
     plan = [
+        ("Induction & Compliance", "05-10-2026", "", "in-progress", 45.0),
         ("Workplace Safety Fundamentals", "04-11-2026", "12-11-2026", "completed", 100.0),
         ("Behavioral Based Safety", "08-11-2026", "18-11-2026", "completed", 100.0),
         ("Time Management Skills", "12-11-2026", "", "in-progress", 55.0),
@@ -969,6 +970,114 @@ with tab_benchmark:
                     "Total_Records": "Total",
                     "Benchmark_Status": "Status vs Target",
                 },
+            )
+
+        # ---- Month-wise Employee Progress % Matrix (e.g. Oct 45%, Nov 5%, Dec 25%) ----
+        st.write("")
+        st.subheader("📈 Employee Month-wise Progress % Matrix")
+        st.caption(
+            "Track every employee's average course progress percentage side-by-side across months "
+            "(e.g., **Oct 2026: 45%**, **Nov 2026: 5%**, **Dec 2026: 25%**). Blank cells mean no course activity in that month."
+        )
+
+        # Chronological month order (oldest -> newest)
+        chrono_yms = (
+            df[["Activity_YM_Sort", "Activity_YM"]]
+            .dropna()
+            .drop_duplicates()
+            .sort_values("Activity_YM_Sort", ascending=True)["Activity_YM"]
+            .tolist()
+        )
+        valid_prog_df = filtered.dropna(subset=["Activity_YM", col_emp_id])
+        if valid_prog_df.empty or not chrono_yms:
+            st.info("Need `Employee Id`, dates, and `Content_Progress_Percentage` to build the month-wise matrix.")
+        else:
+            # Employee base info (strictly 1 row per Employee Id)
+            m_info_cols = [c for c in [col_name, meta["col_desig"], meta["col_group"]] if c]
+            m_agg = {c: (c, "first") for c in m_info_cols}
+            m_agg["Overall_Avg_%"] = ("Clean_Progress", "mean")
+            emp_base = valid_prog_df.groupby(col_emp_id, dropna=False, as_index=False).agg(**m_agg)
+            emp_base["Overall_Avg_%"] = emp_base["Overall_Avg_%"].round(1)
+
+            # Fast vectorized pivot: rows = Employee Id, cols = Month-Year, values = mean progress %
+            piv = valid_prog_df.pivot_table(
+                index=col_emp_id,
+                columns="Activity_YM",
+                values="Clean_Progress",
+                aggfunc="mean",
+                observed=True,
+            ).round(1)
+
+            present_months = [m for m in chrono_yms if m in piv.columns]
+            piv = piv[present_months].reset_index()
+            matrix_df = emp_base.merge(piv, on=col_emp_id, how="left")
+
+            # Optional quick search for a specific employee
+            m_search = st.text_input(
+                "Search Employee for Month-wise % Trend",
+                placeholder="Type Employee ID or Name (e.g. RSP101)...",
+                key="matrix_emp_search",
+            )
+            view_matrix = matrix_df
+            if m_search.strip():
+                mq = m_search.strip().lower()
+                mm = view_matrix[col_emp_id].astype(str).str.lower().str.contains(mq, na=False)
+                if col_name:
+                    mm = mm | view_matrix[col_name].astype(str).str.lower().str.contains(mq, na=False)
+                view_matrix = view_matrix[mm]
+
+            # Show sleek monthly trend line if 1 employee is matched!
+            if len(view_matrix) == 1 and present_months:
+                emp_row = view_matrix.iloc[0]
+                emp_label = f"{emp_row[col_emp_id]}" + (f" — {emp_row[col_name]}" if col_name and pd.notna(emp_row[col_name]) else "")
+                trend_vals = [emp_row[m] if pd.notna(emp_row[m]) else None for m in present_months]
+                fig_emp_t = go.Figure()
+                fig_emp_t.add_trace(
+                    go.Scatter(
+                        x=present_months,
+                        y=trend_vals,
+                        mode="lines+markers+text",
+                        text=[f"{v:.1f}%" if v is not None else "" for v in trend_vals],
+                        textposition="top center",
+                        line=dict(color="#0d9488", width=3),
+                        marker=dict(size=9),
+                        connectgaps=False,
+                    )
+                )
+                fig_emp_t.update_layout(
+                    title=f"Monthly Progress % Journey: {emp_label}",
+                    height=260,
+                    margin=dict(l=10, r=10, t=40, b=10),
+                    yaxis=dict(title="Avg Progress %", range=[0, 110]),
+                    plot_bgcolor="rgba(0,0,0,0)",
+                    paper_bgcolor="rgba(0,0,0,0)",
+                )
+                st.plotly_chart(fig_emp_t, use_container_width=True)
+
+            # Format percentage columns nicely
+            col_cfg = {
+                "Overall_Avg_%": st.column_config.ProgressColumn(
+                    "Overall Avg %",
+                    format="%.1f%%",
+                    min_value=0,
+                    max_value=100,
+                )
+            }
+            for m in present_months:
+                col_cfg[m] = st.column_config.NumberColumn(m, format="%.1f%%")
+
+            st.download_button(
+                label="⬇️ Download Month-wise Progress % Matrix CSV",
+                data=view_matrix.to_csv(index=False).encode("utf-8"),
+                file_name="rsp_monthwise_progress_matrix.csv",
+                mime="text/csv",
+            )
+
+            st.dataframe(
+                view_matrix.sort_values("Overall_Avg_%", ascending=False, na_position="last"),
+                use_container_width=True,
+                hide_index=True,
+                column_config=col_cfg,
             )
 
 # ==============================================================================
