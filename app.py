@@ -184,55 +184,59 @@ def clean_phone_series(series: pd.Series) -> pd.Series:
 
 
 def fast_read_csv_filtered(file_bytes: bytes):
-    """High-speed CSV reader with header pre-scan, chunked early RSP filter, and low peak RAM."""
-    buf = io.BytesIO(file_bytes)
+    """High-speed CSV reader with safe multi-encoding retry (UTF-8, CP1252, Latin-1) & chunked RSP filter."""
     size_mb = len(file_bytes) / (1024 * 1024)
 
-    # Detect encoding & read header only (instant)
-    encoding = "utf-8"
-    try:
-        header_df = pd.read_csv(buf, nrows=0, encoding=encoding)
-    except UnicodeDecodeError:
-        encoding = "latin1"
-        buf.seek(0)
-        header_df = pd.read_csv(buf, nrows=0, encoding=encoding)
+    # Try encodings safely across BOTH header AND full body (handles Excel LTSC / Odia / special chars)
+    encodings = [("utf-8-sig", "strict"), ("utf-8", "strict"), ("cp1252", "strict"), ("latin1", "strict"), ("utf-8", "replace")]
+    last_err = None
 
-    all_cols = header_df.columns.tolist()
-    keep_cols = [c for c in all_cols if is_needed_col(c)] or all_cols
-    tag_col = find_col(keep_cols, ["Tag"])
+    for enc, err_mode in encodings:
+        try:
+            buf = io.BytesIO(file_bytes)
+            header_df = pd.read_csv(buf, nrows=0, encoding=enc, encoding_errors=err_mode)
+            all_cols = header_df.columns.tolist()
+            keep_cols = [c for c in all_cols if is_needed_col(c)] or all_cols
+            tag_col = find_col(keep_cols, ["Tag"])
 
-    buf.seek(0)
-    # Large CSV (> 20 MB): chunk + filter RSP immediately per chunk so peak RAM stays tiny!
-    if size_mb > 20 and tag_col:
-        chunks = []
-        original_rows = 0
-        rsp_found = False
-        for chunk in pd.read_csv(
-            buf,
-            usecols=keep_cols,
-            encoding=encoding,
-            chunksize=100_000,
-            low_memory=False,
-        ):
-            original_rows += len(chunk)
-            mask = chunk[tag_col].astype(str).str.strip().str.upper() == "RSP"
-            if mask.any():
-                rsp_found = True
-                chunks.append(chunk.loc[mask])
-        if rsp_found and chunks:
-            return pd.concat(chunks, ignore_index=True), original_rows, True
-        # Fallback if no RSP tag rows matched anywhere
-        buf.seek(0)
-        df = pd.read_csv(buf, usecols=keep_cols, encoding=encoding, low_memory=False)
-        return df, len(df), False
+            buf.seek(0)
+            if size_mb > 20 and tag_col:
+                chunks = []
+                original_rows = 0
+                rsp_found = False
+                for chunk in pd.read_csv(
+                    buf,
+                    usecols=keep_cols,
+                    encoding=enc,
+                    encoding_errors=err_mode,
+                    chunksize=100_000,
+                    low_memory=False,
+                ):
+                    original_rows += len(chunk)
+                    mask = chunk[tag_col].astype(str).str.strip().str.upper() == "RSP"
+                    if mask.any():
+                        rsp_found = True
+                        chunks.append(chunk.loc[mask])
+                if rsp_found and chunks:
+                    return pd.concat(chunks, ignore_index=True), original_rows, True
+                buf.seek(0)
+                df = pd.read_csv(buf, usecols=keep_cols, encoding=enc, encoding_errors=err_mode, low_memory=False)
+                return df, len(df), False
 
-    # Normal CSV (<= 20 MB): try multi-threaded PyArrow engine first!
-    try:
-        df = pd.read_csv(buf, usecols=keep_cols, encoding=encoding, engine="pyarrow")
-    except Exception:
-        buf.seek(0)
-        df = pd.read_csv(buf, usecols=keep_cols, encoding=encoding, low_memory=False)
-    return df, len(df), False
+            # Normal CSV (<= 20 MB): try PyArrow first for strict UTF-8
+            if enc in ("utf-8-sig", "utf-8") and err_mode == "strict":
+                try:
+                    df = pd.read_csv(buf, usecols=keep_cols, encoding=enc, engine="pyarrow")
+                    return df, len(df), False
+                except Exception:
+                    buf.seek(0)
+            df = pd.read_csv(buf, usecols=keep_cols, encoding=enc, encoding_errors=err_mode, low_memory=False)
+            return df, len(df), False
+        except UnicodeDecodeError as e:
+            last_err = e
+            continue
+
+    raise last_err if last_err else ValueError("Unable to decode CSV file encoding.")
 
 
 def fast_read_excel(file_bytes: bytes):
