@@ -527,11 +527,18 @@ def compute_employee_period_status(
     emp_df["not_started_courses"] = emp_df["not_started_courses"].fillna(0).astype(int)
     emp_df["hrs_comp_period"] = emp_df["hrs_comp_period"].fillna(0.0).astype(float) if "hrs_comp_period" in emp_df.columns else 0.0
 
-    # In-progress courses & hours active up to end_date (by Enrolled_On when dated)
+    # In-progress courses & hours credited to [start_date, end_date] (matches official RSP Excel rule:
+    # status is 'in-progress', Progress % > 0, and Enrolled_On falls inside [start_date, end_date])
     ip_mask = base["_is_in_progress"] == 1
-    if col_enrolled and end_date is not None:
+    if "Clean_Progress" in base.columns:
+        ip_mask = ip_mask & (base["Clean_Progress"].fillna(0) > 0)
+    if col_enrolled and (start_date is not None or end_date is not None):
         edt = base[col_enrolled]
-        ip_mask = ip_mask & (edt.isna() | (edt <= end_date))
+        ip_mask = ip_mask & edt.notna()
+        if start_date is not None:
+            ip_mask = ip_mask & (edt >= start_date)
+        if end_date is not None:
+            ip_mask = ip_mask & (edt <= end_date)
 
     ip_agg_spec = {"in_progress_courses": ("_is_in_progress", "sum")}
     if has_hrs_ip:
@@ -610,6 +617,107 @@ def compute_employee_period_status(
         "less_than_1hr_employees": lt1_emp,
     }
     return display, counts
+
+
+def compute_daily_eod_progress(
+    df: pd.DataFrame,
+    meta: dict,
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
+    target_employees: int | None = None,
+    target_courses: int | None = None,
+):
+    """
+    Accurate Day-by-Day End-of-Day (EOD) cumulative progress tracker from start_date to end_date.
+    For each calendar day D in [start_date, end_date]:
+      - Courses Completed (On Day): courses with Completed_On == D
+      - Cumulative Courses: running total of completions in [start_date, D]
+      - Unique Employees Completed (Cum.): TRUE unique employees with >=1 completion in [start_date, D]
+      - In Progress Only (Cum.): unique employees with 0 completions in [start_date, D] and >=1 In Progress course (Enrolled_On <= D when dated)
+      - Not Started / No Activity: Total Unique Employees - Completed (Cum.) - In Progress Only (Cum.)
+    Every day's three buckets ALWAYS sum exactly to Total Unique Employees.
+    """
+    col_emp_id = meta.get("col_emp_id")
+    col_completed = meta.get("col_completed")
+    col_enrolled = meta.get("col_enrolled")
+    if not col_emp_id or df.empty:
+        return pd.DataFrame()
+
+    base = df[df[col_emp_id].notna()].copy()
+    if base.empty:
+        return pd.DataFrame()
+
+    all_emp_ids = set(base[col_emp_id].unique())
+    total_emp = len(all_emp_ids)
+
+    start_norm = pd.Timestamp(start_date).normalize()
+    end_norm = pd.Timestamp(end_date).normalize()
+    if start_norm > end_norm:
+        start_norm, end_norm = end_norm, start_norm
+
+    # Cap range at 366 days so charts/tables stay fast even if user picks All Time
+    if (end_norm - start_norm).days > 365:
+        start_norm = end_norm - pd.Timedelta(days=365)
+
+    days = pd.date_range(start_norm, end_norm, freq="D")
+
+    # Pre-filter completed rows in window
+    if col_completed and col_completed in base.columns:
+        c_rows = base[(base["_is_completed"] == 1) & base[col_completed].notna()].copy()
+        c_rows["_c_day"] = c_rows[col_completed].dt.normalize()
+        c_rows = c_rows[(c_rows["_c_day"] >= start_norm) & (c_rows["_c_day"] <= end_norm)]
+        # Earliest completion day per employee inside [start_norm, end_norm]
+        first_comp_day = c_rows.groupby(col_emp_id, observed=True)["_c_day"].min()
+        daily_courses_map = c_rows.groupby("_c_day", observed=True)["_is_completed"].sum().to_dict()
+    else:
+        first_comp_day = pd.Series(dtype="datetime64[ns]")
+        daily_courses_map = {}
+
+    # Pre-filter in-progress rows credited inside [start_norm, end_norm] with Progress % > 0
+    ip_cond = base["_is_in_progress"] == 1
+    if "Clean_Progress" in base.columns:
+        ip_cond = ip_cond & (base["Clean_Progress"].fillna(0) > 0)
+    ip_rows = base[ip_cond].copy()
+    if not ip_rows.empty and col_enrolled and col_enrolled in ip_rows.columns:
+        ip_rows = ip_rows[ip_rows[col_enrolled].notna()].copy()
+        ip_rows["_ip_day"] = ip_rows[col_enrolled].dt.normalize()
+        ip_rows = ip_rows[(ip_rows["_ip_day"] >= start_norm) & (ip_rows["_ip_day"] <= end_norm)]
+        first_ip_day = ip_rows.groupby(col_emp_id, observed=True)["_ip_day"].min()
+    else:
+        first_ip_day = pd.Series(dtype="datetime64[ns]")
+
+    rows = []
+    cum_courses = 0
+    for d in days:
+        day_courses = int(daily_courses_map.get(d, 0))
+        cum_courses += day_courses
+
+        comp_set = set(first_comp_day[first_comp_day <= d].index) if not first_comp_day.empty else set()
+        ip_set = set(first_ip_day[first_ip_day <= d].index) if not first_ip_day.empty else set()
+        ip_only_set = ip_set - comp_set
+
+        comp_cnt = len(comp_set)
+        ip_cnt = len(ip_only_set)
+        ns_cnt = total_emp - comp_cnt - ip_cnt
+        pct_comp = round((comp_cnt / total_emp * 100.0) if total_emp > 0 else 0.0, 2)
+
+        row = {
+            "Date": d.strftime("%d %b %Y"),
+            "Total Unique Employees": total_emp,
+            "Courses Completed (Day)": day_courses,
+            "Cumulative Courses": cum_courses,
+            "Completed (≥1, Cum.)": comp_cnt,
+            "In Progress Only": ip_cnt,
+            "Not Started Yet": ns_cnt,
+            "% Employees Completed": pct_comp,
+        }
+        if target_employees is not None and target_employees > 0:
+            row["Target Gap (Emp.)"] = max(0, int(target_employees) - comp_cnt)
+        if target_courses is not None and target_courses > 0:
+            row["Target Gap (Courses)"] = max(0, int(target_courses) - cum_courses)
+        rows.append(row)
+
+    return pd.DataFrame(rows)
 
 
 def compute_monthly_executive_summary(df: pd.DataFrame, col_emp_id: str | None):
@@ -1207,6 +1315,112 @@ with tab_overview:
                 st.dataframe(show_emp_df.head(500).astype(str), use_container_width=True, hide_index=True, height=240)
                 if len(show_emp_df) > 500:
                     st.caption(f"Showing first 500 of {len(show_emp_df):,} employees. Use the download buttons above for the full CSV.")
+
+        st.write("")
+        st.subheader("Daily End-of-Day Progress & Benchmark Tracker")
+        st.caption("Tracks true cumulative unique employees and courses at the end of every single day from your chosen start date through your end date (e.g., 1 Jan 2027 → 2 Jan 2027).")
+
+        b_start_default = start_pick if period_mode != "All Time" else default_jan1
+        b_end_default = end_pick if period_mode != "All Time" else picker_max_dt
+
+        bc1, bc2, bc3, bc4 = st.columns([1, 1, 1, 1])
+        with bc1:
+            eod_start = st.date_input(
+                "Benchmark Start Date",
+                value=b_start_default,
+                min_value=min_dt,
+                max_value=picker_max_dt,
+                key="eod_start_dt",
+            )
+        with bc2:
+            eod_end = st.date_input(
+                "Benchmark End Date",
+                value=b_end_default,
+                min_value=min_dt,
+                max_value=picker_max_dt,
+                key="eod_end_dt",
+            )
+        with bc3:
+            tgt_emp = st.number_input(
+                "Target Unique Employees",
+                min_value=0,
+                value=int(tot_e),
+                step=50,
+                key="eod_tgt_emp",
+            )
+        with bc4:
+            tgt_crs = st.number_input(
+                "Target Total Courses",
+                min_value=0,
+                value=int(max(100, tot_e)),
+                step=50,
+                key="eod_tgt_crs",
+            )
+
+        daily_eod_df = compute_daily_eod_progress(
+            filtered,
+            meta,
+            pd.Timestamp(eod_start),
+            pd.Timestamp(eod_end),
+            target_employees=int(tgt_emp) if tgt_emp > 0 else None,
+            target_courses=int(tgt_crs) if tgt_crs > 0 else None,
+        )
+
+        if not daily_eod_df.empty:
+            latest_row = daily_eod_df.iloc[-1]
+            c_done = int(latest_row["Completed (≥1, Cum.)"])
+            c_ip = int(latest_row["In Progress Only"])
+            c_ns = int(latest_row["Not Started Yet"])
+            c_crs = int(latest_row["Cumulative Courses"])
+
+            st.success(
+                f"**As of End of {latest_row['Date']}:** "
+                f"**{c_done:,} / {tot_e:,}** unique employees completed (**{latest_row['% Employees Completed']:.2f}%**)  ·  "
+                f"**{c_ip:,}** in progress only  ·  **{c_ns:,}** not started yet  ·  "
+                f"**{c_crs:,}** cumulative courses completed"
+                + (f"  ·  **Target Gap:** {max(0, int(tgt_emp) - c_done):,} employees" if tgt_emp > 0 else "")
+            )
+
+            dc1, dc2 = st.columns([1.3, 1])
+            with dc1:
+                st.download_button(
+                    label="⬇️ Download Daily End-of-Day Report CSV",
+                    data=daily_eod_df.to_csv(index=False).encode("utf-8"),
+                    file_name="rsp_daily_eod_progress.csv",
+                    mime="text/csv",
+                    key="dl_daily_eod_csv",
+                )
+                st.dataframe(daily_eod_df, use_container_width=True, hide_index=True, height=260)
+            with dc2:
+                fig_eod = go.Figure()
+                fig_eod.add_trace(
+                    go.Bar(
+                        x=daily_eod_df["Date"],
+                        y=daily_eod_df["Courses Completed (Day)"],
+                        name="Courses Completed (Day)",
+                        marker_color="#0284c7",
+                    )
+                )
+                fig_eod.add_trace(
+                    go.Scatter(
+                        x=daily_eod_df["Date"],
+                        y=daily_eod_df["Completed (≥1, Cum.)"],
+                        name="Unique Emp. Completed (Cum.)",
+                        mode="lines+markers",
+                        yaxis="y2",
+                        line=dict(color="#0d9488", width=2.5),
+                    )
+                )
+                fig_eod.update_layout(
+                    height=305,
+                    margin=dict(l=5, r=5, t=20, b=10),
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                    yaxis=dict(title="Courses / Day"),
+                    yaxis2=dict(title="Cum. Unique Emp.", overlaying="y", side="right", showgrid=False),
+                    plot_bgcolor="rgba(0,0,0,0)",
+                    paper_bgcolor="rgba(0,0,0,0)",
+                )
+                st.plotly_chart(fig_eod, use_container_width=True)
 
         st.divider()
 
