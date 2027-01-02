@@ -1019,6 +1019,10 @@ with tab_overview:
         st.subheader("Employee Completion & Learning Hours Tracker")
         st.caption("Track Total Unique Employees, Total Courses Completed, filter-wise status (Completed / In Progress / Not Started), employees with < 1 learning hour, and download completed vs. pending lists.")
 
+        # Current IST timestamp ("Till Now")
+        now_ist = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None)
+        today_ist = now_ist.date()
+
         all_dates = []
         if meta.get("col_completed"):
             all_dates.append(filtered[meta["col_completed"]].dropna())
@@ -1027,12 +1031,22 @@ with tab_overview:
         non_empty_dates = [d for d in all_dates if not d.empty]
         if non_empty_dates:
             min_dt = min(d.min() for d in non_empty_dates).date()
-            max_dt = max(d.max() for d in non_empty_dates).date()
+            data_max_ts = max(d.max() for d in non_empty_dates)
+            data_max_dt = data_max_ts.date()
         else:
-            min_dt = pd.Timestamp.today().date()
-            max_dt = min_dt
+            min_dt = today_ist
+            data_max_ts = now_ist
+            data_max_dt = today_ist
 
-        default_jan1 = pd.Timestamp(year=max_dt.year, month=1, day=1).date()
+        # Allow selecting up to TODAY (IST) even if uploaded CSV snapshot ended earlier
+        picker_max_dt = max(data_max_dt, today_ist)
+
+        st.caption(
+            f"🕒 **Current time (IST):** {now_ist.strftime('%d %b %Y, %I:%M %p')}  ·  "
+            f"**Latest record in uploaded file:** {data_max_ts.strftime('%d %b %Y')}"
+        )
+
+        default_jan1 = pd.Timestamp(year=picker_max_dt.year, month=1, day=1).date()
         if default_jan1 < min_dt:
             default_jan1 = min_dt
 
@@ -1049,9 +1063,9 @@ with tab_overview:
             period_label = "All Time"
         elif period_mode == "From Jan 1 → Till Now":
             with fc2:
-                start_pick = st.date_input("From Date", value=default_jan1, min_value=min_dt, max_value=max_dt, key="emp_jan_start")
+                start_pick = st.date_input("From Date", value=default_jan1, min_value=min_dt, max_value=picker_max_dt, key="emp_jan_start")
             with fc3:
-                end_pick = st.date_input("To Date (Till)", value=max_dt, min_value=min_dt, max_value=max_dt, key="emp_jan_end")
+                end_pick = st.date_input("To Date (Till)", value=picker_max_dt, min_value=min_dt, max_value=picker_max_dt, key="emp_jan_end")
             if start_pick > end_pick:
                 start_pick, end_pick = end_pick, start_pick
             p_start = pd.Timestamp(start_pick)
@@ -1059,14 +1073,20 @@ with tab_overview:
             period_label = f"{start_pick.strftime('%d %b %Y')} → {end_pick.strftime('%d %b %Y')}"
         else:
             with fc2:
-                start_pick = st.date_input("From Date", value=min_dt, min_value=min_dt, max_value=max_dt, key="emp_custom_start")
+                start_pick = st.date_input("From Date", value=min_dt, min_value=min_dt, max_value=picker_max_dt, key="emp_custom_start")
             with fc3:
-                end_pick = st.date_input("To Date (Till)", value=max_dt, min_value=min_dt, max_value=max_dt, key="emp_custom_end")
+                end_pick = st.date_input("To Date (Till)", value=picker_max_dt, min_value=min_dt, max_value=picker_max_dt, key="emp_custom_end")
             if start_pick > end_pick:
                 start_pick, end_pick = end_pick, start_pick
             p_start = pd.Timestamp(start_pick)
             p_end = pd.Timestamp(end_pick) + pd.Timedelta(hours=23, minutes=59, seconds=59)
             period_label = f"{start_pick.strftime('%d %b %Y')} → {end_pick.strftime('%d %b %Y')}"
+
+        if p_end is not None and end_pick > data_max_dt:
+            st.info(
+                f"You selected through **{end_pick.strftime('%d %b %Y')}**, but the uploaded report only has records up to **{data_max_dt.strftime('%d %b %Y')}**. "
+                f"Upload a newer iGOT CSV export to see completions after {data_max_dt.strftime('%d %b %Y')}."
+            )
 
         emp_status_df, emp_counts = compute_employee_period_status(filtered, meta, p_start, p_end)
 
