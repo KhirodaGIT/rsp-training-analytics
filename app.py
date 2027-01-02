@@ -93,17 +93,18 @@ st.markdown(
         background: #ffffff;
         border: 1px solid #e5e7eb;
         border-radius: 12px;
-        padding: 14px 16px;
+        padding: 13px 15px;
         box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+        height: 100%;
     }
-    .kpi-label { font-size: 0.82rem; color: #64748b; font-weight: 500; margin-bottom: 4px; }
-    .kpi-value { font-size: 1.6rem; color: #0f172a; font-weight: 700; line-height: 1.2; }
+    .kpi-label { font-size: 0.8rem; color: #475569; font-weight: 600; margin-bottom: 4px; }
+    .kpi-value { font-size: 1.5rem; color: #0f172a; font-weight: 800; line-height: 1.2; }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# Only load columns needed for dashboard & calling follow-up list
+# Only load columns needed for Executive Learning Hours, Benchmarks & Calling List
 NEEDED_KEYWORDS = (
     "tag",
     "employee id",
@@ -118,6 +119,9 @@ NEEDED_KEYWORDS = (
     "content_name",
     "course name",
     "course",
+    "content_duration",
+    "duration",
+    "content_type",
     "status",
     "progress",
     "enrolled_on",
@@ -152,7 +156,7 @@ def find_col(cols, candidates):
 
 
 def fast_parse_dates(series: pd.Series) -> pd.Series:
-    """Parse dates 10-50x faster by parsing ONLY unique date strings and mapping back."""
+    """Parse dates up to 50x faster by parsing ONLY unique date strings and mapping back."""
     if pd.api.types.is_datetime64_any_dtype(series):
         return series
     uniques = series.dropna().unique()
@@ -162,8 +166,47 @@ def fast_parse_dates(series: pd.Series) -> pd.Series:
         parsed_uniques = pd.to_datetime(uniques, format="mixed", dayfirst=True, errors="coerce")
     except TypeError:
         parsed_uniques = pd.to_datetime(uniques, dayfirst=True, errors="coerce")
-    mapping = dict(zip(uniques, parsed_uniques))
-    return series.map(mapping)
+    return series.map(dict(zip(uniques, parsed_uniques)))
+
+
+def _parse_single_duration_to_hours(val) -> float:
+    """Convert Content_Duration ('HH:MM:SS', 'HH:MM', '>24:00:00', or numeric hours) safely to float hours."""
+    if pd.isna(val):
+        return 0.0
+    if isinstance(val, pd.Timedelta):
+        return max(val.total_seconds() / 3600.0, 0.0)
+    if isinstance(val, (int, float)):
+        return max(float(val), 0.0)
+    s = str(val).strip()
+    if not s or s.lower() in {"nan", "none", "null", "-", "na", "n/a"}:
+        return 0.0
+    # Handle Excel time serial / datetime strings (e.g., '1900-01-01 02:30:00')
+    if " " in s and ":" in s:
+        s = s.split(" ")[-1]
+    if ":" in s:
+        parts = s.split(":")
+        try:
+            if len(parts) == 3:
+                h, m, sec = float(parts[0]), float(parts[1]), float(parts[2])
+                return max(h + m / 60.0 + sec / 3600.0, 0.0)
+            if len(parts) == 2:
+                h, m = float(parts[0]), float(parts[1])
+                return max(h + m / 60.0, 0.0)
+        except ValueError:
+            return 0.0
+    try:
+        return max(float(s), 0.0)
+    except ValueError:
+        return 0.0
+
+
+def fast_parse_duration_hours(series: pd.Series) -> pd.Series:
+    """Parse Content_Duration to hours fast by converting only unique values and mapping back."""
+    uniques = series.dropna().unique()
+    if len(uniques) == 0:
+        return pd.Series(0.0, index=series.index, dtype="float32")
+    mapping = {u: _parse_single_duration_to_hours(u) for u in uniques}
+    return series.map(mapping).fillna(0.0).astype("float32")
 
 
 def vectorized_normalize_status(series: pd.Series) -> pd.Series:
@@ -186,9 +229,13 @@ def clean_phone_series(series: pd.Series) -> pd.Series:
 def fast_read_csv_filtered(file_bytes: bytes):
     """High-speed CSV reader with safe multi-encoding retry (UTF-8, CP1252, Latin-1) & chunked RSP filter."""
     size_mb = len(file_bytes) / (1024 * 1024)
-
-    # Try encodings safely across BOTH header AND full body (handles Excel LTSC / Odia / special chars)
-    encodings = [("utf-8-sig", "strict"), ("utf-8", "strict"), ("cp1252", "strict"), ("latin1", "strict"), ("utf-8", "replace")]
+    encodings = [
+        ("utf-8-sig", "strict"),
+        ("utf-8", "strict"),
+        ("cp1252", "strict"),
+        ("latin1", "strict"),
+        ("utf-8", "replace"),
+    ]
     last_err = None
 
     for enc, err_mode in encodings:
@@ -223,7 +270,6 @@ def fast_read_csv_filtered(file_bytes: bytes):
                 df = pd.read_csv(buf, usecols=keep_cols, encoding=enc, encoding_errors=err_mode, low_memory=False)
                 return df, len(df), False
 
-            # Normal CSV (<= 20 MB): try PyArrow first for strict UTF-8
             if enc in ("utf-8-sig", "utf-8") and err_mode == "strict":
                 try:
                     df = pd.read_csv(buf, usecols=keep_cols, encoding=enc, engine="pyarrow")
@@ -250,7 +296,7 @@ def fast_read_excel(file_bytes: bytes):
 
 
 def build_clean_pipeline(df: pd.DataFrame, original_rows_override=None, prefiltered_rsp=False):
-    """Shared fast cleaning pipeline for uploaded files and demo sample data."""
+    """Clean uploaded data and compute exact monthly learning hours matching HRDC/iGOT rules."""
     original_rows = original_rows_override if original_rows_override is not None else len(df)
     df.columns = [str(c).strip() for c in df.columns]
     cols = df.columns.tolist()
@@ -264,6 +310,7 @@ def build_clean_pipeline(df: pd.DataFrame, original_rows_override=None, prefilte
     col_email = find_col(cols, ["Email"])
     col_phone = find_col(cols, ["Phone_Number", "Phone_no", "Phone"])
     col_course = find_col(cols, ["Content_Name", "Course Name", "Course"])
+    col_duration = find_col(cols, ["Content_Duration", "Duration"])
     col_status = find_col(cols, ["Status", "Course Status"])
     col_progress = find_col(cols, ["Content_Progress_Percentage", "Progress Percentage", "Progress"])
     col_enrolled = find_col(cols, ["Enrolled_On", "Enrolled On", "Enrollment Date"])
@@ -302,7 +349,6 @@ def build_clean_pipeline(df: pd.DataFrame, original_rows_override=None, prefilte
     if col_course:
         df[col_course] = df[col_course].astype(str).str.strip()
 
-    # Fast unique-value date parsing (up to 50x faster on huge datasets!)
     if col_enrolled:
         df[col_enrolled] = fast_parse_dates(df[col_enrolled])
     if col_completed:
@@ -324,24 +370,45 @@ def build_clean_pipeline(df: pd.DataFrame, original_rows_override=None, prefilte
     df["_is_in_progress"] = (df["Clean_Status"] == "In Progress").astype("int8")
     df["_is_not_started"] = (df["Clean_Status"] == "Not Started").astype("int8")
 
+    # Progress % (0..100 scale)
     if col_progress:
         prog = pd.to_numeric(df[col_progress], errors="coerce")
         p_max = prog.dropna().max()
         if pd.notna(p_max) and 0 < p_max <= 1.0:
             prog = prog * 100
-        df["Clean_Progress"] = prog.astype("float32")
+        df["Clean_Progress"] = prog.clip(lower=0, upper=100).astype("float32")
     else:
         df["Clean_Progress"] = pd.Series(pd.NA, index=df.index, dtype="float32")
 
-    # Completed month (for Completed MoM trend)
+    # Official Course Duration in Hours (handles HH:MM:SS, HH:MM, >24:00:00, and numeric hours!)
+    if col_duration:
+        df["Duration_Hours"] = fast_parse_duration_hours(df[col_duration])
+    else:
+        df["Duration_Hours"] = pd.Series(0.0, index=df.index, dtype="float32")
+
+    # Exact HRDC/iGOT Learning Hours credit rules:
+    # - Completed course: full Content_Duration, credited to Completed_On month
+    # - In-progress course: Content_Duration * (Progress % / 100), credited to Enrolled_On month
+    prog_ratio = df["Clean_Progress"].fillna(0.0) / 100.0
+    df["_hrs_completed"] = (df["Duration_Hours"] * df["_is_completed"]).astype("float32")
+    df["_hrs_in_progress"] = (df["Duration_Hours"] * prog_ratio * df["_is_in_progress"]).astype("float32")
+
+    # Separate Month keys for exact attribution
     if col_completed:
-        df["Completed_YM"] = df[col_completed].dt.strftime("%b %Y")
+        df["Completed_YM"] = df[col_completed].dt.strftime("%b-%Y")
         df["Completed_YM_Sort"] = (df[col_completed].dt.year * 100 + df[col_completed].dt.month).astype("float32")
     else:
         df["Completed_YM"] = pd.NA
         df["Completed_YM_Sort"] = pd.NA
 
-    # Activity month: Completed_On if available, otherwise Enrolled_On (keeps pending employees visible!)
+    if col_enrolled:
+        df["Enrolled_YM"] = df[col_enrolled].dt.strftime("%b-%Y")
+        df["Enrolled_YM_Sort"] = (df[col_enrolled].dt.year * 100 + df[col_enrolled].dt.month).astype("float32")
+    else:
+        df["Enrolled_YM"] = pd.NA
+        df["Enrolled_YM_Sort"] = pd.NA
+
+    # Activity month: Completed_On if completed, otherwise Enrolled_On (keeps pending employees visible!)
     if col_completed and col_enrolled:
         activity_dt = df[col_completed].fillna(df[col_enrolled])
     elif col_completed:
@@ -351,7 +418,7 @@ def build_clean_pipeline(df: pd.DataFrame, original_rows_override=None, prefilte
     else:
         activity_dt = pd.Series(pd.NaT, index=df.index)
 
-    df["Activity_YM"] = activity_dt.dt.strftime("%b %Y")
+    df["Activity_YM"] = activity_dt.dt.strftime("%b-%Y")
     df["Activity_YM_Sort"] = (activity_dt.dt.year * 100 + activity_dt.dt.month).astype("float32")
 
     # Days pending since enrollment
@@ -367,6 +434,7 @@ def build_clean_pipeline(df: pd.DataFrame, original_rows_override=None, prefilte
         "rsp_rows": len(df),
         "duplicates_removed": duplicates_removed,
         "rsp_filtered": rsp_filtered,
+        "has_duration": col_duration is not None,
         "col_emp_id": col_emp_id,
         "col_name": col_name,
         "col_desig": col_desig,
@@ -375,11 +443,123 @@ def build_clean_pipeline(df: pd.DataFrame, original_rows_override=None, prefilte
         "col_email": col_email,
         "col_phone": col_phone,
         "col_course": col_course,
+        "col_duration": col_duration,
         "col_status": col_status,
         "col_completed": col_completed,
         "col_enrolled": col_enrolled,
     }
     return df, meta
+
+
+def compute_monthly_executive_summary(df: pd.DataFrame, col_emp_id: str | None):
+    """
+    Build the exact executive monthly summary matching HRDC/iGOT reporting rules:
+    - Courses Completed: count of completed courses credited to Completed_On month
+    - Hours – Completed Courses: full Content_Duration credited to Completed_On month
+    - Hours – In-Progress Courses: Content_Duration * Progress% credited to Enrolled_On month
+    - Total Learning Hours: Completed Hours + In-Progress Hours
+    - Employees Learning: unique employees who completed a course OR enrolled in a course with progress > 0% in that month
+    - Employees Completing ≥1 Course: unique employees who completed ≥1 course in that month
+    - Cumulative Courses & Cumulative Learning Hours: running totals across months
+    - Total row: sums courses & hours, and shows TRUE unique employee counts (not double-counted sums!)
+    """
+    # 1. Completed metrics grouped by Completed_On month
+    comp_df = df[(df["_is_completed"] == 1) & df["Completed_YM_Sort"].notna()]
+    comp_agg = (
+        comp_df.groupby(["Completed_YM_Sort", "Completed_YM"], as_index=False, observed=True)
+        .agg(
+            courses_completed=("_is_completed", "sum"),
+            hours_completed=("_hrs_completed", "sum"),
+            emp_completed=(col_emp_id, "nunique") if col_emp_id else ("_is_completed", "sum"),
+        )
+        .rename(columns={"Completed_YM_Sort": "ym_sort", "Completed_YM": "Month"})
+    )
+
+    # 2. In-Progress hours grouped by Enrolled_On month
+    inprog_df = df[(df["_is_in_progress"] == 1) & df["Enrolled_YM_Sort"].notna()]
+    inprog_agg = (
+        inprog_df.groupby(["Enrolled_YM_Sort", "Enrolled_YM"], as_index=False, observed=True)
+        .agg(hours_in_progress=("_hrs_in_progress", "sum"))
+        .rename(columns={"Enrolled_YM_Sort": "ym_sort", "Enrolled_YM": "Month"})
+    )
+
+    # 3. Employees Learning per month:
+    #    completed in month M (via Completed_On) OR enrolled in month M (via Enrolled_On) with progress > 0%
+    if col_emp_id:
+        e_comp = comp_df[[col_emp_id, "Completed_YM_Sort", "Completed_YM"]].dropna(subset=[col_emp_id]).rename(
+            columns={"Completed_YM_Sort": "ym_sort", "Completed_YM": "Month"}
+        )
+        prog_pos = df[(df["Clean_Progress"].fillna(0) > 0) & df["Enrolled_YM_Sort"].notna() & df[col_emp_id].notna()]
+        e_prog = prog_pos[[col_emp_id, "Enrolled_YM_Sort", "Enrolled_YM"]].rename(
+            columns={"Enrolled_YM_Sort": "ym_sort", "Enrolled_YM": "Month"}
+        )
+        e_all = pd.concat([e_comp, e_prog], ignore_index=True).drop_duplicates()
+        emp_learn_agg = (
+            e_all.groupby(["ym_sort", "Month"], as_index=False, observed=True)
+            .agg(employees_learning=(col_emp_id, "nunique"))
+        )
+        total_emp_learning = int(e_all[col_emp_id].nunique())
+        total_emp_completed = int(comp_df[col_emp_id].nunique(dropna=True))
+    else:
+        emp_learn_agg = pd.DataFrame(columns=["ym_sort", "Month", "employees_learning"])
+        total_emp_learning = 0
+        total_emp_completed = 0
+
+    # Merge all monthly frames cleanly
+    summary = comp_agg.merge(inprog_agg, on=["ym_sort", "Month"], how="outer")
+    summary = summary.merge(emp_learn_agg, on=["ym_sort", "Month"], how="outer")
+    if summary.empty:
+        return pd.DataFrame(), {}
+
+    for c in ["courses_completed", "hours_completed", "hours_in_progress", "employees_learning", "emp_completed"]:
+        if c not in summary.columns:
+            summary[c] = 0
+        summary[c] = summary[c].fillna(0)
+
+    summary = summary.sort_values("ym_sort").reset_index(drop=True)
+    summary["courses_completed"] = summary["courses_completed"].astype(int)
+    summary["employees_learning"] = summary["employees_learning"].astype(int)
+    summary["emp_completed"] = summary["emp_completed"].astype(int)
+    summary["hours_completed"] = summary["hours_completed"].round(1)
+    summary["hours_in_progress"] = summary["hours_in_progress"].round(1)
+    summary["total_learning_hours"] = (summary["hours_completed"] + summary["hours_in_progress"]).round(1)
+    summary["cumulative_courses"] = summary["courses_completed"].cumsum()
+    summary["cumulative_learning_hours"] = summary["total_learning_hours"].cumsum().round(1)
+
+    display = summary.rename(
+        columns={
+            "courses_completed": "Courses Completed",
+            "hours_completed": "Hours – Completed Courses",
+            "hours_in_progress": "Hours – In-Progress Courses",
+            "total_learning_hours": "Total Learning Hours",
+            "employees_learning": "Employees Learning",
+            "emp_completed": "Employees Completing ≥1 Course",
+            "cumulative_courses": "Cumulative Courses",
+            "cumulative_learning_hours": "Cumulative Learning Hours",
+        }
+    )[
+        [
+            "Month",
+            "Courses Completed",
+            "Hours – Completed Courses",
+            "Hours – In-Progress Courses",
+            "Total Learning Hours",
+            "Employees Learning",
+            "Employees Completing ≥1 Course",
+            "Cumulative Courses",
+            "Cumulative Learning Hours",
+        ]
+    ]
+
+    totals = {
+        "Courses Completed": int(summary["courses_completed"].sum()),
+        "Hours – Completed Courses": round(float(summary["hours_completed"].sum()), 1),
+        "Hours – In-Progress Courses": round(float(summary["hours_in_progress"].sum()), 1),
+        "Total Learning Hours": round(float(summary["total_learning_hours"].sum()), 1),
+        "Employees Learning": total_emp_learning,
+        "Employees Completing ≥1 Course": total_emp_completed,
+    }
+    return display, totals
 
 
 @st.cache_data(show_spinner=False, ttl=3600, max_entries=2)
@@ -407,7 +587,7 @@ def load_and_clean_data(file_bytes: bytes, file_name: str):
 
 @st.cache_data(show_spinner=False)
 def generate_demo_data():
-    """Illustrative sample RSP dataset covering Nov & Dec benchmarks and follow-up statuses."""
+    """Illustrative sample RSP dataset covering Aug–Jan with Content_Duration hours."""
     rows = []
     employees = [
         ("RSP101", "Employee A", "Junior Engineer", "Group B", "employee.a@example.com", "9000000101"),
@@ -418,23 +598,22 @@ def generate_demo_data():
         ("RSP106", "Employee F", "Section Officer", "Group B", "employee.f@example.com", "9000000106"),
     ]
     plan = [
-        ("Induction & Compliance", "05-10-2026", "", "in-progress", 45.0),
-        ("Workplace Safety Fundamentals", "04-11-2026", "12-11-2026", "completed", 100.0),
-        ("Behavioral Based Safety", "08-11-2026", "18-11-2026", "completed", 100.0),
-        ("Time Management Skills", "12-11-2026", "", "in-progress", 55.0),
-        ("AI for Presentations", "02-12-2026", "09-12-2026", "completed", 100.0),
-        ("Total Quality Management", "05-12-2026", "14-12-2026", "completed", 100.0),
-        ("Cyber Scams & Awareness", "10-12-2026", "", "in-progress", 40.0),
-        ("Responsible Use of AI", "14-12-2026", "", "not-started", 0.0),
+        ("Plant Orientation", "05-08-2026", "14-08-2026", "completed", 100.0, "01:30:00"),
+        ("Safety Standards", "08-09-2026", "18-09-2026", "completed", 100.0, "02:00:00"),
+        ("Induction & Compliance", "05-10-2026", "", "in-progress", 45.0, "03:00:00"),
+        ("Workplace Safety Fundamentals", "04-11-2026", "12-11-2026", "completed", 100.0, "01:45:00"),
+        ("Behavioral Based Safety", "08-11-2026", "18-11-2026", "completed", 100.0, "01:15:00"),
+        ("AI for Presentations", "02-12-2026", "09-12-2026", "completed", 100.0, "00:50:00"),
+        ("Total Quality Management", "05-12-2026", "14-12-2026", "completed", 100.0, "02:30:00"),
+        ("Cyber Scams & Awareness", "10-12-2026", "", "in-progress", 40.0, "01:00:00"),
+        ("Responsible Use of AI", "14-12-2026", "", "not-started", 0.0, "01:20:00"),
     ]
     for i, (eid, name, desig, grp, email, phone) in enumerate(employees):
-        for j, (course, enr, comp, st_val, prog) in enumerate(plan):
-            if i in (2, 5) and j >= 4:
+        for j, (course, enr, comp, st_val, prog, dur) in enumerate(plan):
+            if i in (2, 5) and j >= 6:
                 status, prog_v, comp_v = "not-started", 0.0, ""
-            elif i == 1 and j == 1:
+            elif i == 1 and j == 4:
                 status, prog_v, comp_v = "in-progress", 60.0, ""
-            elif i == 4 and j == 4:
-                status, prog_v, comp_v = "in-progress", 35.0, ""
             else:
                 status, prog_v, comp_v = st_val, prog, comp
             rows.append(
@@ -447,6 +626,7 @@ def generate_demo_data():
                     "Email": email,
                     "Phone_Number": phone,
                     "Content_Name": course,
+                    "Content_Duration": dur,
                     "Status": status,
                     "Content_Progress_Percentage": prog_v,
                     "Enrolled_On": enr,
@@ -455,7 +635,7 @@ def generate_demo_data():
             )
     rows.append(rows[0].copy())
     df, meta = build_clean_pipeline(pd.DataFrame(rows))
-    meta["load_seconds"] = 0.05
+    meta["load_seconds"] = 0.04
     return df, meta
 
 
@@ -468,13 +648,13 @@ st.markdown(
     <div class="hero-box">
         <div class="hero-title">📊 RSP Learning &amp; Training Analytics</div>
         <div class="hero-sub">
-            Turbo-charged month-wise training tracker, custom monthly benchmarks, and employee calling lists —
-            engineered with chunked CSV streaming, Rust Excel engine, and vectorized analytics.
+            Executive monthly training summary, learning hours tracking, custom benchmarks, and employee follow-up lists —
+            built for instant leadership reporting.
         </div>
-        <span class="hero-pill">⚡ Calamine + PyArrow Engine</span>
+        <span class="hero-pill">⏱️ Completed &amp; In-Progress Hours</span>
+        <span class="hero-pill">📈 Cumulative Courses &amp; Hours</span>
         <span class="hero-pill">🎯 Month-wise Benchmarks</span>
         <span class="hero-pill">📞 Follow-Up Calling List</span>
-        <span class="hero-pill">🧹 Smart Deduplication</span>
     </div>
     """,
     unsafe_allow_html=True,
@@ -484,7 +664,7 @@ st.markdown(
 uploaded_file = st.file_uploader(
     "Upload your training report (CSV / Parquet / Excel)",
     type=["csv", "xlsx", "xls", "parquet"],
-    help="Chunked RSP streaming for large CSVs and fast Calamine reader for Excel (.xlsx).",
+    help="Automatically calculates Completed Hours, In-Progress Hours, Total Learning Hours, Employees Learning, and Cumulative trends.",
 )
 
 if uploaded_file is not None:
@@ -498,7 +678,7 @@ if uploaded_file is None and not st.session_state["demo_mode"]:
             st.session_state["demo_mode"] = True
             st.rerun()
     with col_note:
-        st.caption("Click **Try Interactive Demo Dashboard** to preview **Monthly Benchmarks**, **Calling Lists**, and **Charts** using sample placeholder data.")
+        st.caption("Preview the **Monthly Learning Hours Table**, **Cumulative Trends**, **Benchmarks**, and **Calling List** with sample placeholder data.")
 
     st.write("")
     s1, s2, s3 = st.columns(3)
@@ -507,8 +687,8 @@ if uploaded_file is None and not st.session_state["demo_mode"]:
             """
             <div class="step-card">
                 <span class="step-num">TAB 1</span>
-                <div class="step-title">Overview &amp; MoM Trends</div>
-                <p class="step-desc">Unique employees, completed/in-progress/not-started KPIs, Month-over-Month trend combo chart, status donut, and designation rankings.</p>
+                <div class="step-title">Monthly Summary &amp; Hours</div>
+                <p class="step-desc">Exact monthly table showing <b>Courses Completed</b>, <b>Hours (Completed &amp; In-Progress)</b>, <b>Total Learning Hours</b>, <b>Employees Learning</b>, <b>Employees Completing ≥1 Course</b>, and <b>Cumulative</b> totals.</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -518,8 +698,8 @@ if uploaded_file is None and not st.session_state["demo_mode"]:
             """
             <div class="step-card">
                 <span class="step-num">TAB 2</span>
-                <div class="step-title">Month-wise Benchmarks</div>
-                <p class="step-desc">Set a <b>different course target for every month</b> (e.g., Nov = 2, Dec = 3) and instantly see who is <b>Target Met</b>, <b>Below Target</b>, or <b>Action Required</b>.</p>
+                <div class="step-title">Benchmarks &amp; Progress %</div>
+                <p class="step-desc">Set custom course targets per month and track every employee's <b>Oct → Nov → Dec Progress %</b> side-by-side with trend chart and CSV export.</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -530,28 +710,30 @@ if uploaded_file is None and not st.session_state["demo_mode"]:
             <div class="step-card">
                 <span class="step-num">TAB 3</span>
                 <div class="step-title">Follow-Up &amp; Calling List</div>
-                <p class="step-desc">Filter any month and any employee for <b>Not Started</b> or <b>In Progress</b> courses — with phone, email, days pending, and one-click CSV export.</p>
+                <p class="step-desc">Filter any month and status (<b>Not Started</b> / <b>In Progress</b>) with phone, email, days pending, and one-click Calling List CSV export.</p>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
     st.write("")
-    t1, t2, t3 = st.tabs(["⚡ Speed Engine", "📋 Supported Columns", "🔒 Data Privacy"])
+    t1, t2, t3 = st.tabs(["📐 How Learning Hours Are Counted", "📋 Supported Columns", "🔒 Data Privacy"])
     with t1:
         st.markdown(
             """
-            * **Large CSV (> 20 MB):** Automatically read in 100k-row chunks with **early RSP filtering** (cuts peak RAM by ~75%).
-            * **Excel (`.xlsx`):** Uses Rust-powered **`python-calamine`** (10–20× faster than `openpyxl`).
-            * **Date Parsing:** Parses only unique date strings and maps back (up to 50× faster on 100k+ rows).
-            * **Memory Optimization:** Low-cardinality columns stored as `category` and flags as `int8`.
+            * **Completed Course:** Full official `Content_Duration` credited to the month of **`Completed_On`**.
+            * **In-Progress Course:** `Content_Duration × (Progress % / 100)` credited to the month of **`Enrolled_On`**.
+            * **Total Learning Hours:** Completed Hours + In-Progress Hours.
+            * **Employees Learning:** Unique employees who completed a course **or** enrolled in a course with progress > 0% in that month.
+            * **Employees Completing ≥1 Course:** Unique employees who completed at least 1 course in that month.
+            * **Totals Row:** Sums courses & hours, and counts **true unique employees** across all months (never double-counted).
             """
         )
     with t2:
         st.markdown(
             """
             * **Employee & Contact:** `Employee Id`, `Full_Name`, `Designation`, `Group`, `Tag`, `Department`, `Email`, `Phone_Number`
-            * **Training:** `Content_Name`, `Status`, `Content_Progress_Percentage`
+            * **Training:** `Content_Name`, `Content_Duration`, `Status`, `Content_Progress_Percentage`
             * **Dates:** `Enrolled_On`, `Completed_On` *(Indian `DD-MM-YYYY` supported)*
             """
         )
@@ -571,7 +753,7 @@ if is_demo:
     df, meta = generate_demo_data()
     source_name = "Sample Demo Dataset (Illustrative Placeholders)"
 else:
-    with st.spinner("Processing with high-speed engine (chunked RSP filter + unique-date parser)..."):
+    with st.spinner("Processing report & calculating monthly learning hours..."):
         try:
             df, meta = load_and_clean_data(uploaded_file.getvalue(), uploaded_file.name)
             source_name = uploaded_file.name
@@ -601,7 +783,10 @@ else:
         f"**{meta['rsp_rows']:,}** clean rows · **{meta['duplicates_removed']:,}** exact duplicates removed"
     )
 
-# Ordered list of available Activity Year-Months (newest first)
+if not meta["has_duration"]:
+    st.info("Note: No `Content_Duration` column was detected in this file, so Learning Hours are shown as `0.0`.")
+
+# Ordered Activity Year-Months (newest first)
 ym_df = (
     df[["Activity_YM_Sort", "Activity_YM"]]
     .dropna()
@@ -622,7 +807,7 @@ with st.sidebar:
     filtered = df
 
     if ordered_yms:
-        sel_yms = st.multiselect("Month-Year (All Statuses)", ordered_yms, default=[])
+        sel_yms = st.multiselect("Month-Year", ordered_yms, default=[])
         if sel_yms:
             filtered = filtered[filtered["Activity_YM"].isin(sel_yms)]
 
@@ -657,214 +842,241 @@ with st.sidebar:
             filtered = filtered[m_emp]
 
     st.divider()
-    st.caption("Month-Year uses `Completed_On` for completed courses and `Enrolled_On` for pending courses.")
+    st.caption("Completed hours credit to `Completed_On` month. In-progress hours credit to `Enrolled_On` month.")
 
 # ---------- Main Navigation Tabs ----------
 tab_overview, tab_benchmark, tab_followup = st.tabs(
-    ["📊 Overview & Trends", "🎯 Monthly Benchmark", "📞 Follow-Up & Calling List"]
+    ["📊 Monthly Summary & Hours", "🎯 Benchmarks & Progress %", "📞 Follow-Up & Calling List"]
 )
 
 # ==============================================================================
-# TAB 1: OVERVIEW & TRENDS
+# TAB 1: EXECUTIVE MONTHLY SUMMARY & LEARNING HOURS (EXACT BLUE-HEADER METRICS)
 # ==============================================================================
 with tab_overview:
-    unique_employees = int(filtered[col_emp_id].nunique(dropna=True)) if col_emp_id else 0
-    completed_count = int(filtered["_is_completed"].sum())
-    in_progress_count = int(filtered["_is_in_progress"].sum())
-    not_started_count = int(filtered["_is_not_started"].sum())
-    avg_progress = filtered["Clean_Progress"].mean()
-    avg_progress_str = f"{avg_progress:.1f}%" if pd.notna(avg_progress) else "N/A"
-    avg_courses = completed_count / unique_employees if unique_employees > 0 else 0
+    exec_table, exec_totals = compute_monthly_executive_summary(filtered, col_emp_id)
 
-    k1, k2, k3, k4, k5 = st.columns(5)
-    for col_widget, label, value in [
-        (k1, "Unique Employees", f"{unique_employees:,}"),
-        (k2, "Completed Courses", f"{completed_count:,}"),
-        (k3, "In-Progress", f"{in_progress_count:,}"),
-        (k4, "Not Started", f"{not_started_count:,}"),
-        (k5, "Avg Progress", avg_progress_str),
-    ]:
-        with col_widget:
+    if exec_totals:
+        k1, k2, k3, k4, k5, k6 = st.columns(6)
+        for widget, label, val in [
+            (k1, "Courses Completed", f"{exec_totals['Courses Completed']:,}"),
+            (k2, "Hours – Completed", f"{exec_totals['Hours – Completed Courses']:,.1f}"),
+            (k3, "Hours – In-Progress", f"{exec_totals['Hours – In-Progress Courses']:,.1f}"),
+            (k4, "Total Learning Hours", f"{exec_totals['Total Learning Hours']:,.1f}"),
+            (k5, "Employees Learning", f"{exec_totals['Employees Learning']:,}"),
+            (k6, "Completed ≥1 Course", f"{exec_totals['Employees Completing ≥1 Course']:,}"),
+        ]:
+            with widget:
+                st.markdown(
+                    f'<div class="kpi-card"><div class="kpi-label">{label}</div>'
+                    f'<div class="kpi-value">{val}</div></div>',
+                    unsafe_allow_html=True,
+                )
+
+        st.write("")
+        st.subheader("Monthly Learning Performance Summary")
+
+        # Add clean Total row (with true unique employee counts, NOT summed!)
+        total_row = pd.DataFrame(
+            [
+                {
+                    "Month": "Total",
+                    "Courses Completed": exec_totals["Courses Completed"],
+                    "Hours – Completed Courses": exec_totals["Hours – Completed Courses"],
+                    "Hours – In-Progress Courses": exec_totals["Hours – In-Progress Courses"],
+                    "Total Learning Hours": exec_totals["Total Learning Hours"],
+                    "Employees Learning": exec_totals["Employees Learning"],
+                    "Employees Completing ≥1 Course": exec_totals["Employees Completing ≥1 Course"],
+                    "Cumulative Courses": exec_totals["Courses Completed"],
+                    "Cumulative Learning Hours": exec_totals["Total Learning Hours"],
+                }
+            ]
+        )
+        export_exec = pd.concat([exec_table, total_row], ignore_index=True)
+
+        st.download_button(
+            label="⬇️ Download Monthly Executive Summary CSV",
+            data=export_exec.to_csv(index=False).encode("utf-8"),
+            file_name="rsp_monthly_learning_summary.csv",
+            mime="text/csv",
+        )
+
+        st.dataframe(
+            export_exec,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Courses Completed": st.column_config.NumberColumn(format="%d"),
+                "Hours – Completed Courses": st.column_config.NumberColumn(format="%.1f"),
+                "Hours – In-Progress Courses": st.column_config.NumberColumn(format="%.1f"),
+                "Total Learning Hours": st.column_config.NumberColumn(format="%.1f"),
+                "Employees Learning": st.column_config.NumberColumn(format="%d"),
+                "Employees Completing ≥1 Course": st.column_config.NumberColumn(format="%d"),
+                "Cumulative Courses": st.column_config.NumberColumn(format="%d"),
+                "Cumulative Learning Hours": st.column_config.NumberColumn(format="%.1f"),
+            },
+        )
+
+        with st.expander("How these numbers are counted"):
             st.markdown(
-                f'<div class="kpi-card"><div class="kpi-label">{label}</div>'
-                f'<div class="kpi-value">{value}</div></div>',
-                unsafe_allow_html=True,
+                """
+                * **Completed course:** Full `Content_Duration`, credited to the month of **`Completed_On`**.
+                * **In-progress course:** `Content_Duration × Content_Progress_Percentage`, credited to the month of **`Enrolled_On`**.
+                * **Courses Completed** includes all content types (Course, Curated Program, External Content).
+                * **Employees Learning** = unique employees who completed a course OR enrolled in a course with progress above 0% in that month.
+                * **Total row** shows **true unique employees** across the whole period (not double-counted monthly sums).
+                """
             )
 
-    st.caption(
-        f"Average completed courses per unique employee: **{avg_courses:.2f}** · "
-        f"Showing **{len(filtered):,}** training records"
-    )
-    st.write("")
-
-    c_left, c_right = st.columns([1.45, 1])
-    with c_left:
-        st.subheader("Monthly Course Completions & MoM Trend")
-        comp_df = filtered[(filtered["_is_completed"] == 1) & filtered["Completed_YM_Sort"].notna()]
-        if not comp_df.empty:
-            monthly = (
-                comp_df.groupby(["Completed_YM_Sort", "Completed_YM"], as_index=False, observed=True)
-                .size()
-                .rename(columns={"size": "Completions"})
-                .sort_values("Completed_YM_Sort")
-            )
-            monthly["MoM_Growth_%"] = monthly["Completions"].pct_change() * 100
-
-            fig_mom = go.Figure()
-            fig_mom.add_trace(
+        st.write("")
+        # Side-by-side Executive Charts
+        c_left, c_right = st.columns(2)
+        with c_left:
+            st.subheader("Monthly & Cumulative Learning Hours")
+            fig_hrs = go.Figure()
+            fig_hrs.add_trace(
                 go.Bar(
-                    x=monthly["Completed_YM"],
-                    y=monthly["Completions"],
-                    name="Completions",
-                    marker_color="#14b8a6",
+                    x=exec_table["Month"],
+                    y=exec_table["Hours – Completed Courses"],
+                    name="Completed Hours",
+                    marker_color="#0d9488",
                 )
             )
-            fig_mom.add_trace(
+            fig_hrs.add_trace(
+                go.Bar(
+                    x=exec_table["Month"],
+                    y=exec_table["Hours – In-Progress Courses"],
+                    name="In-Progress Hours",
+                    marker_color="#f59e0b",
+                )
+            )
+            fig_hrs.add_trace(
                 go.Scatter(
-                    x=monthly["Completed_YM"],
-                    y=monthly["MoM_Growth_%"],
-                    name="MoM Growth %",
+                    x=exec_table["Month"],
+                    y=exec_table["Cumulative Learning Hours"],
+                    name="Cumulative Hours",
                     mode="lines+markers",
                     yaxis="y2",
                     line=dict(color="#1e3a8a", width=2.5),
                 )
             )
-            fig_mom.update_layout(
+            fig_hrs.update_layout(
+                barmode="stack",
                 height=340,
                 margin=dict(l=10, r=10, t=20, b=10),
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-                yaxis=dict(title="Completed Courses"),
-                yaxis2=dict(title="MoM Growth (%)", overlaying="y", side="right", showgrid=False),
+                yaxis=dict(title="Monthly Hours"),
+                yaxis2=dict(title="Cumulative Hours", overlaying="y", side="right", showgrid=False),
                 plot_bgcolor="rgba(0,0,0,0)",
                 paper_bgcolor="rgba(0,0,0,0)",
             )
-            st.plotly_chart(fig_mom, use_container_width=True)
-        else:
-            st.info("No completion date records found for the current filter selection.")
+            st.plotly_chart(fig_hrs, use_container_width=True)
 
-    with c_right:
-        st.subheader("Course Status Breakdown")
-        status_counts = filtered["Clean_Status"].astype(str).value_counts().reset_index()
-        status_counts.columns = ["Status", "Count"]
-        color_map = {
-            "Completed": "#14b8a6",
-            "In Progress": "#f59e0b",
-            "Not Started": "#64748b",
-            "Unknown": "#cbd5e1",
-            "Other": "#94a3b8",
-        }
-        fig_donut = px.pie(
-            status_counts,
-            names="Status",
-            values="Count",
-            hole=0.58,
-            color="Status",
-            color_discrete_map=color_map,
-        )
-        fig_donut.update_traces(textinfo="percent+label")
-        fig_donut.update_layout(
-            height=340,
-            margin=dict(l=10, r=10, t=20, b=10),
-            showlegend=False,
-            annotations=[
-                dict(
-                    text=f"<b>{len(filtered):,}</b><br>Total",
-                    x=0.5,
-                    y=0.5,
-                    font_size=14,
-                    showarrow=False,
+        with c_right:
+            st.subheader("Monthly & Cumulative Courses Completed")
+            fig_crs = go.Figure()
+            fig_crs.add_trace(
+                go.Bar(
+                    x=exec_table["Month"],
+                    y=exec_table["Courses Completed"],
+                    name="Courses Completed",
+                    marker_color="#0284c7",
                 )
-            ],
-        )
-        st.plotly_chart(fig_donut, use_container_width=True)
+            )
+            fig_crs.add_trace(
+                go.Scatter(
+                    x=exec_table["Month"],
+                    y=exec_table["Cumulative Courses"],
+                    name="Cumulative Courses",
+                    mode="lines+markers",
+                    yaxis="y2",
+                    line=dict(color="#0f172a", width=2.5),
+                )
+            )
+            fig_crs.update_layout(
+                height=340,
+                margin=dict(l=10, r=10, t=20, b=10),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                yaxis=dict(title="Monthly Courses"),
+                yaxis2=dict(title="Cumulative Courses", overlaying="y", side="right", showgrid=False),
+                plot_bgcolor="rgba(0,0,0,0)",
+                paper_bgcolor="rgba(0,0,0,0)",
+            )
+            st.plotly_chart(fig_crs, use_container_width=True)
 
-    # Month-wise Status Comparison
-    if ordered_yms:
-        st.subheader("Month-wise Status Comparison (Completed vs In Progress vs Not Started)")
-        m_status = (
-            filtered.dropna(subset=["Activity_YM_Sort"])
-            .groupby(["Activity_YM_Sort", "Activity_YM"], as_index=False, observed=True)
-            .agg(
-                Completed=("_is_completed", "sum"),
-                In_Progress=("_is_in_progress", "sum"),
-                Not_Started=("_is_not_started", "sum"),
+        # Second row: Employees Learning vs Completing >=1 Course + Status Donut
+        c_emp, c_don = st.columns([1.4, 1])
+        with c_emp:
+            st.subheader("Employees Learning vs Completing ≥1 Course")
+            fig_emp = go.Figure()
+            fig_emp.add_trace(
+                go.Bar(
+                    x=exec_table["Month"],
+                    y=exec_table["Employees Learning"],
+                    name="Employees Learning",
+                    marker_color="#1d4ed8",
+                )
             )
-            .sort_values("Activity_YM_Sort")
-        )
-        if not m_status.empty:
-            m_melt = m_status.melt(
-                id_vars=["Activity_YM_Sort", "Activity_YM"],
-                value_vars=["Completed", "In_Progress", "Not_Started"],
-                var_name="Status",
-                value_name="Courses",
+            fig_emp.add_trace(
+                go.Bar(
+                    x=exec_table["Month"],
+                    y=exec_table["Employees Completing ≥1 Course"],
+                    name="Completing ≥1 Course",
+                    marker_color="#14b8a6",
+                )
             )
-            m_melt["Status"] = m_melt["Status"].str.replace("_", " ")
-            fig_stack = px.bar(
-                m_melt,
-                x="Activity_YM",
-                y="Courses",
-                color="Status",
+            fig_emp.update_layout(
                 barmode="group",
+                height=320,
+                margin=dict(l=10, r=10, t=20, b=10),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                yaxis=dict(title="Unique Employees"),
+                plot_bgcolor="rgba(0,0,0,0)",
+                paper_bgcolor="rgba(0,0,0,0)",
+            )
+            st.plotly_chart(fig_emp, use_container_width=True)
+
+        with c_don:
+            st.subheader("Overall Course Status")
+            status_counts = filtered["Clean_Status"].astype(str).value_counts().reset_index()
+            status_counts.columns = ["Status", "Count"]
+            fig_donut = px.pie(
+                status_counts,
+                names="Status",
+                values="Count",
+                hole=0.58,
+                color="Status",
                 color_discrete_map={
                     "Completed": "#14b8a6",
                     "In Progress": "#f59e0b",
                     "Not Started": "#64748b",
+                    "Unknown": "#cbd5e1",
+                    "Other": "#94a3b8",
                 },
             )
-            fig_stack.update_layout(
+            fig_donut.update_traces(textinfo="percent+label")
+            fig_donut.update_layout(
                 height=320,
-                margin=dict(l=10, r=10, t=10, b=10),
-                xaxis_title="",
-                yaxis_title="Course Records",
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-                plot_bgcolor="rgba(0,0,0,0)",
-                paper_bgcolor="rgba(0,0,0,0)",
+                margin=dict(l=10, r=10, t=20, b=10),
+                showlegend=False,
+                annotations=[
+                    dict(text=f"<b>{len(filtered):,}</b><br>Total", x=0.5, y=0.5, font_size=14, showarrow=False)
+                ],
             )
-            st.plotly_chart(fig_stack, use_container_width=True)
-
-    # Top 10 Designations
-    if meta["col_desig"]:
-        st.subheader("Top 10 Designations by Completed Courses")
-        desig_comp = (
-            filtered[filtered["_is_completed"] == 1]
-            .groupby(meta["col_desig"], as_index=False, observed=True)
-            .size()
-            .rename(columns={"size": "Completed"})
-            .sort_values("Completed", ascending=False)
-            .head(10)
-            .sort_values("Completed", ascending=True)
-        )
-        if not desig_comp.empty:
-            fig_desig = px.bar(
-                desig_comp,
-                x="Completed",
-                y=meta["col_desig"],
-                orientation="h",
-                text="Completed",
-                color_discrete_sequence=["#0284c7"],
-            )
-            fig_desig.update_traces(textposition="outside")
-            fig_desig.update_layout(
-                height=340,
-                margin=dict(l=10, r=30, t=10, b=10),
-                yaxis_title="",
-                xaxis_title="Completed Courses",
-                plot_bgcolor="rgba(0,0,0,0)",
-                paper_bgcolor="rgba(0,0,0,0)",
-            )
-            st.plotly_chart(fig_desig, use_container_width=True)
+            st.plotly_chart(fig_donut, use_container_width=True)
+    else:
+        st.info("No date-stamped training records found for the current filter selection.")
 
     with st.expander("View Cleaned RSP Data Preview (first 200 rows)"):
         preview_cols = [c for c in filtered.columns if not c.startswith("_")]
         st.dataframe(filtered[preview_cols].head(200).astype(str), use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# TAB 2: MONTH-WISE SEPARATE BENCHMARK TRACKER (FAST VECTORIZED .first())
+# TAB 2: MONTH-WISE BENCHMARKS & EMPLOYEE PROGRESS % MATRIX
 # ==============================================================================
 with tab_benchmark:
     st.subheader("🎯 Custom Month-wise Benchmarks")
     st.caption(
-        "Set a **different completed-course target for each month** (for example: Nov 2026 = 2, Dec 2026 = 3). "
+        "Set a **different completed-course target for each month** (for example: Nov-2026 = 2, Dec-2026 = 3). "
         "Every employee is grouped strictly by **`Employee Id`** (1 employee = 1 row) and graded against that month's benchmark."
     )
 
@@ -902,7 +1114,6 @@ with tab_benchmark:
         if month_df.empty:
             st.warning(f"No records found for **{focus_month}** with the current sidebar filters.")
         else:
-            # Pure C-speed vectorized groupby using .first() (skips NaN automatically!)
             info_cols = [c for c in [col_name, meta["col_desig"], meta["col_group"], meta["col_phone"], meta["col_email"]] if c]
             agg_dict = {c: (c, "first") for c in info_cols}
             agg_dict.update(
@@ -919,7 +1130,6 @@ with tab_benchmark:
             emp_month["Benchmark"] = month_target
             emp_month["Shortfall"] = (month_target - emp_month["Completed"]).clip(lower=0)
 
-            # Fast vectorized grading
             emp_month["Benchmark_Status"] = "🔴 Action Required"
             emp_month.loc[emp_month["Completed"] > 0, "Benchmark_Status"] = "⚠️ Below Target"
             emp_month.loc[emp_month["Completed"] >= month_target, "Benchmark_Status"] = "✅ Target Met"
@@ -954,7 +1164,7 @@ with tab_benchmark:
             st.download_button(
                 label=f"⬇️ Download {focus_month} Benchmark Report CSV",
                 data=view_bench.to_csv(index=False).encode("utf-8"),
-                file_name=f"rsp_benchmark_{focus_month.replace(' ', '_')}.csv",
+                file_name=f"rsp_benchmark_{focus_month}.csv",
                 mime="text/csv",
             )
 
@@ -963,12 +1173,7 @@ with tab_benchmark:
                 use_container_width=True,
                 hide_index=True,
                 column_config={
-                    "Avg_Progress": st.column_config.ProgressColumn(
-                        "Avg Progress %",
-                        format="%.1f%%",
-                        min_value=0,
-                        max_value=100,
-                    ),
+                    "Avg_Progress": st.column_config.ProgressColumn("Avg Progress %", format="%.1f%%", min_value=0, max_value=100),
                     "In_Progress": "In Progress",
                     "Not_Started": "Not Started",
                     "Total_Records": "Total",
@@ -976,15 +1181,14 @@ with tab_benchmark:
                 },
             )
 
-        # ---- Month-wise Employee Progress % Matrix (e.g. Oct 45%, Nov 5%, Dec 25%) ----
+        # ---- Month-wise Employee Progress % Matrix ----
         st.write("")
         st.subheader("📈 Employee Month-wise Progress % Matrix")
         st.caption(
             "Track every employee's average course progress percentage side-by-side across months "
-            "(e.g., **Oct 2026: 45%**, **Nov 2026: 5%**, **Dec 2026: 25%**). Blank cells mean no course activity in that month."
+            "(e.g., **Oct-2026: 45%**, **Nov-2026: 5%**, **Dec-2026: 25%**). Blank cells mean no activity in that month."
         )
 
-        # Chronological month order (oldest -> newest)
         chrono_yms = (
             df[["Activity_YM_Sort", "Activity_YM"]]
             .dropna()
@@ -996,14 +1200,12 @@ with tab_benchmark:
         if valid_prog_df.empty or not chrono_yms:
             st.info("Need `Employee Id`, dates, and `Content_Progress_Percentage` to build the month-wise matrix.")
         else:
-            # Employee base info (strictly 1 row per Employee Id)
             m_info_cols = [c for c in [col_name, meta["col_desig"], meta["col_group"]] if c]
             m_agg = {c: (c, "first") for c in m_info_cols}
             m_agg["Overall_Avg_%"] = ("Clean_Progress", "mean")
             emp_base = valid_prog_df.groupby(col_emp_id, dropna=False, as_index=False).agg(**m_agg)
             emp_base["Overall_Avg_%"] = emp_base["Overall_Avg_%"].round(1)
 
-            # Fast vectorized pivot: rows = Employee Id, cols = Month-Year, values = mean progress %
             piv = valid_prog_df.pivot_table(
                 index=col_emp_id,
                 columns="Activity_YM",
@@ -1011,12 +1213,10 @@ with tab_benchmark:
                 aggfunc="mean",
                 observed=True,
             ).round(1)
-
             present_months = [m for m in chrono_yms if m in piv.columns]
             piv = piv[present_months].reset_index()
             matrix_df = emp_base.merge(piv, on=col_emp_id, how="left")
 
-            # Optional quick search for a specific employee
             m_search = st.text_input(
                 "Search Employee for Month-wise % Trend",
                 placeholder="Type Employee ID or Name (e.g. RSP101)...",
@@ -1030,7 +1230,6 @@ with tab_benchmark:
                     mm = mm | view_matrix[col_name].astype(str).str.lower().str.contains(mq, na=False)
                 view_matrix = view_matrix[mm]
 
-            # Show sleek monthly trend line if 1 employee is matched!
             if len(view_matrix) == 1 and present_months:
                 emp_row = view_matrix.iloc[0]
                 emp_label = f"{emp_row[col_emp_id]}" + (f" — {emp_row[col_name]}" if col_name and pd.notna(emp_row[col_name]) else "")
@@ -1058,14 +1257,8 @@ with tab_benchmark:
                 )
                 st.plotly_chart(fig_emp_t, use_container_width=True)
 
-            # Format percentage columns nicely
             col_cfg = {
-                "Overall_Avg_%": st.column_config.ProgressColumn(
-                    "Overall Avg %",
-                    format="%.1f%%",
-                    min_value=0,
-                    max_value=100,
-                )
+                "Overall_Avg_%": st.column_config.ProgressColumn("Overall Avg %", format="%.1f%%", min_value=0, max_value=100)
             }
             for m in present_months:
                 col_cfg[m] = st.column_config.NumberColumn(m, format="%.1f%%")
@@ -1076,7 +1269,6 @@ with tab_benchmark:
                 file_name="rsp_monthwise_progress_matrix.csv",
                 mime="text/csv",
             )
-
             st.dataframe(
                 view_matrix.sort_values("Overall_Avg_%", ascending=False, na_position="last"),
                 use_container_width=True,
@@ -1181,12 +1373,7 @@ with tab_followup:
         column_config={
             "Activity_YM": "Month-Year",
             "Clean_Status": "Status",
-            "Clean_Progress": st.column_config.ProgressColumn(
-                "Progress %",
-                format="%.1f%%",
-                min_value=0,
-                max_value=100,
-            ),
+            "Clean_Progress": st.column_config.ProgressColumn("Progress %", format="%.1f%%", min_value=0, max_value=100),
             "Days_Since_Enrolled": "Days Pending",
         },
     )
