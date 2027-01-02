@@ -451,6 +451,147 @@ def build_clean_pipeline(df: pd.DataFrame, original_rows_override=None, prefilte
     return df, meta
 
 
+def compute_employee_period_status(
+    df: pd.DataFrame,
+    meta: dict,
+    start_date: pd.Timestamp | None = None,
+    end_date: pd.Timestamp | None = None,
+):
+    """
+    Unique employee-level completion status for a selected date window (e.g., Jan 1 -> Till Now).
+    Every unique employee falls into ONE mutually exclusive status bucket so counts sum exactly to Total Unique Employees:
+      - Completed (≥1 Course): completed >= 1 course with Completed_On in [start_date, end_date]
+      - In Progress Only: 0 completions in period, but >= 1 In Progress course (Enrolled_On <= end_date when dated)
+      - Not Started / No Activity: 0 completions in period and 0 In Progress courses
+    Also returns total_not_completed = In Progress Only + Not Started / No Activity.
+    """
+    col_emp_id = meta.get("col_emp_id")
+    if not col_emp_id or df.empty:
+        return pd.DataFrame(), {}
+
+    col_completed = meta.get("col_completed")
+    col_enrolled = meta.get("col_enrolled")
+    col_name = meta.get("col_name")
+    col_group = meta.get("col_group")
+    col_desig = meta.get("col_desig")
+    col_phone = meta.get("col_phone")
+
+    base = df[df[col_emp_id].notna()].copy()
+    if base.empty:
+        return pd.DataFrame(), {}
+
+    # Employee profile lookup (first non-null per employee)
+    agg_profile = {}
+    if col_name:
+        agg_profile[col_name] = "first"
+    if col_group:
+        agg_profile[col_group] = "first"
+    if col_desig:
+        agg_profile[col_desig] = "first"
+    if col_phone:
+        agg_profile[col_phone] = "first"
+
+    emp_df = base.groupby(col_emp_id, as_index=False, observed=True).agg(
+        all_time_completed=("_is_completed", "sum"),
+        not_started_courses=("_is_not_started", "sum"),
+        **({} if not agg_profile else {}),
+    )
+    if agg_profile:
+        prof = base.groupby(col_emp_id, as_index=False, observed=True).agg(agg_profile)
+        emp_df = emp_df.merge(prof, on=col_emp_id, how="left")
+
+    # Period-completed courses (by Completed_On)
+    comp_mask = base["_is_completed"] == 1
+    if col_completed and (start_date is not None or end_date is not None):
+        cdt = base[col_completed]
+        comp_mask = comp_mask & cdt.notna()
+        if start_date is not None:
+            comp_mask = comp_mask & (cdt >= start_date)
+        if end_date is not None:
+            comp_mask = comp_mask & (cdt <= end_date)
+    comp_period = (
+        base[comp_mask]
+        .groupby(col_emp_id, as_index=False, observed=True)
+        .agg(
+            completed_in_period=("_is_completed", "sum"),
+            **({"latest_completed_on": (col_completed, "max")} if col_completed else {}),
+        )
+    )
+    emp_df = emp_df.merge(comp_period, on=col_emp_id, how="left")
+    emp_df["completed_in_period"] = emp_df["completed_in_period"].fillna(0).astype(int)
+    emp_df["all_time_completed"] = emp_df["all_time_completed"].fillna(0).astype(int)
+    emp_df["not_started_courses"] = emp_df["not_started_courses"].fillna(0).astype(int)
+
+    # In-progress courses active up to end_date
+    ip_mask = base["_is_in_progress"] == 1
+    if col_enrolled and end_date is not None:
+        edt = base[col_enrolled]
+        ip_mask = ip_mask & (edt.isna() | (edt <= end_date))
+    ip_period = (
+        base[ip_mask]
+        .groupby(col_emp_id, as_index=False, observed=True)
+        .agg(in_progress_courses=("_is_in_progress", "sum"))
+    )
+    emp_df = emp_df.merge(ip_period, on=col_emp_id, how="left")
+    emp_df["in_progress_courses"] = emp_df["in_progress_courses"].fillna(0).astype(int)
+
+    # Assign mutually exclusive status bucket (pure pandas, no extra import needed)
+    emp_df["Period Status"] = "Not Started / No Activity"
+    emp_df.loc[emp_df["in_progress_courses"] > 0, "Period Status"] = "In Progress Only"
+    emp_df.loc[emp_df["completed_in_period"] > 0, "Period Status"] = "Completed (≥1 Course)"
+
+    total_emp = int(len(emp_df))
+    comp_emp = int((emp_df["Period Status"] == "Completed (≥1 Course)").sum())
+    ip_emp = int((emp_df["Period Status"] == "In Progress Only").sum())
+    ns_emp = int((emp_df["Period Status"] == "Not Started / No Activity").sum())
+    not_comp_emp = ip_emp + ns_emp
+
+    # Build clean display columns
+    out_cols = [col_emp_id]
+    rename_map = {col_emp_id: "Employee ID"}
+    for orig, nice in [
+        (col_name, "Full Name"),
+        (col_group, "Group"),
+        (col_desig, "Designation"),
+        (col_phone, "Phone Number"),
+    ]:
+        if orig and orig in emp_df.columns:
+            out_cols.append(orig)
+            rename_map[orig] = nice
+
+    out_cols.extend([
+        "Period Status",
+        "completed_in_period",
+        "all_time_completed",
+        "in_progress_courses",
+        "not_started_courses",
+    ])
+    rename_map.update({
+        "completed_in_period": "Completed (Selected Period)",
+        "all_time_completed": "Completed (All-Time)",
+        "in_progress_courses": "In-Progress Courses",
+        "not_started_courses": "Not Started Courses",
+    })
+    if "latest_completed_on" in emp_df.columns:
+        emp_df["latest_completed_on"] = pd.to_datetime(emp_df["latest_completed_on"], errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+        out_cols.append("latest_completed_on")
+        rename_map["latest_completed_on"] = "Latest Completed On"
+
+    display = emp_df[out_cols].rename(columns=rename_map).sort_values(
+        by=["Period Status", "Completed (Selected Period)", "In-Progress Courses"],
+        ascending=[True, False, False],
+    ).reset_index(drop=True)
+
+    counts = {
+        "total_employees": total_emp,
+        "completed_employees": comp_emp,
+        "in_progress_only": ip_emp,
+        "not_started_only": ns_emp,
+        "not_completed_total": not_comp_emp,
+    }
+    return display, counts
+
+
 def compute_monthly_executive_summary(df: pd.DataFrame, col_emp_id: str | None):
     """
     Build the exact executive monthly summary matching HRDC/iGOT reporting rules:
@@ -853,6 +994,149 @@ tab_overview, tab_benchmark, tab_followup = st.tabs(
 # TAB 1: EXECUTIVE MONTHLY SUMMARY & LEARNING HOURS (EXACT BLUE-HEADER METRICS)
 # ==============================================================================
 with tab_overview:
+    # ---------- EMPLOYEE-LEVEL COMPLETION TRACKER (FROM DATE -> TILL NOW) ----------
+    if col_emp_id and not filtered.empty:
+        st.subheader("Unique Employee Completion Status (Date Range)")
+        st.caption("See how many unique employees have completed at least 1 course, how many are in progress only, and how many have not completed yet in your chosen period (e.g., Jan 1 → Till Now).")
+
+        # Determine dataset date bounds
+        all_dates = []
+        if meta.get("col_completed"):
+            all_dates.append(filtered[meta["col_completed"]].dropna())
+        if meta.get("col_enrolled"):
+            all_dates.append(filtered[meta["col_enrolled"]].dropna())
+        non_empty_dates = [d for d in all_dates if not d.empty]
+        if non_empty_dates:
+            min_dt = min(d.min() for d in non_empty_dates).date()
+            max_dt = max(d.max() for d in non_empty_dates).date()
+        else:
+            min_dt = pd.Timestamp.today().date()
+            max_dt = min_dt
+
+        default_jan1 = pd.Timestamp(year=max_dt.year, month=1, day=1).date()
+        if default_jan1 < min_dt:
+            default_jan1 = min_dt
+
+        fc1, fc2, fc3 = st.columns([1.4, 1, 1])
+        with fc1:
+            period_mode = st.radio(
+                "Quick Period Filter",
+                ["From Jan 1 → Till Now", "All Time", "Custom Date Range"],
+                horizontal=True,
+                key="emp_period_mode",
+            )
+        if period_mode == "All Time":
+            p_start, p_end = None, None
+            period_label = "All Time"
+        elif period_mode == "From Jan 1 → Till Now":
+            with fc2:
+                start_pick = st.date_input("From Date", value=default_jan1, min_value=min_dt, max_value=max_dt, key="emp_jan_start")
+            with fc3:
+                end_pick = st.date_input("To Date (Till)", value=max_dt, min_value=min_dt, max_value=max_dt, key="emp_jan_end")
+            if start_pick > end_pick:
+                start_pick, end_pick = end_pick, start_pick
+            p_start = pd.Timestamp(start_pick)
+            p_end = pd.Timestamp(end_pick) + pd.Timedelta(hours=23, minutes=59, seconds=59)
+            period_label = f"{start_pick.strftime('%d %b %Y')} → {end_pick.strftime('%d %b %Y')}"
+        else:
+            with fc2:
+                start_pick = st.date_input("From Date", value=min_dt, min_value=min_dt, max_value=max_dt, key="emp_custom_start")
+            with fc3:
+                end_pick = st.date_input("To Date (Till)", value=max_dt, min_value=min_dt, max_value=max_dt, key="emp_custom_end")
+            if start_pick > end_pick:
+                start_pick, end_pick = end_pick, start_pick
+            p_start = pd.Timestamp(start_pick)
+            p_end = pd.Timestamp(end_pick) + pd.Timedelta(hours=23, minutes=59, seconds=59)
+            period_label = f"{start_pick.strftime('%d %b %Y')} → {end_pick.strftime('%d %b %Y')}"
+
+        emp_status_df, emp_counts = compute_employee_period_status(filtered, meta, p_start, p_end)
+
+        if emp_counts and emp_counts["total_employees"] > 0:
+            tot_e = emp_counts["total_employees"]
+            comp_e = emp_counts["completed_employees"]
+            not_comp_e = emp_counts["not_completed_total"]
+            ip_e = emp_counts["in_progress_only"]
+            ns_e = emp_counts["not_started_only"]
+
+            ek1, ek2, ek3, ek4, ek5 = st.columns(5)
+            for widget, lbl, val, sub in [
+                (ek1, "Total Unique Employees", f"{tot_e:,}", "100% of filtered RSP list"),
+                (ek2, "Completed (≥1 Course)", f"{comp_e:,}", f"{comp_e / tot_e * 100:.1f}% · {period_label}"),
+                (ek3, "Not Completed Yet", f"{not_comp_e:,}", f"{not_comp_e / tot_e * 100:.1f}% (In-Progress + Not Started)"),
+                (ek4, "In Progress Only", f"{ip_e:,}", f"{ip_e / tot_e * 100:.1f}% · Started, not finished"),
+                (ek5, "Not Started / No Activity", f"{ns_e:,}", f"{ns_e / tot_e * 100:.1f}% · No completion or progress"),
+            ]:
+                with widget:
+                    st.markdown(
+                        f'<div class="kpi-card"><div class="kpi-label">{lbl}</div>'
+                        f'<div class="kpi-value">{val}</div>'
+                        f'<div style="font-size:0.73rem;color:#64748b;margin-top:3px;">{sub}</div></div>',
+                        unsafe_allow_html=True,
+                    )
+
+            st.write("")
+            ev_chart, ev_tbl = st.columns([1, 1.8])
+            with ev_chart:
+                b_df = pd.DataFrame([
+                    {"Status": "Completed (≥1 Course)", "Employees": comp_e},
+                    {"Status": "In Progress Only", "Employees": ip_e},
+                    {"Status": "Not Started / No Activity", "Employees": ns_e},
+                ])
+                fig_emp_split = px.pie(
+                    b_df,
+                    names="Status",
+                    values="Employees",
+                    hole=0.56,
+                    color="Status",
+                    color_discrete_map={
+                        "Completed (≥1 Course)": "#0d9488",
+                        "In Progress Only": "#f59e0b",
+                        "Not Started / No Activity": "#64748b",
+                    },
+                )
+                fig_emp_split.update_traces(textinfo="percent+value")
+                fig_emp_split.update_layout(
+                    height=265,
+                    margin=dict(l=5, r=5, t=10, b=5),
+                    legend=dict(orientation="h", yanchor="top", y=-0.05, xanchor="center", x=0.5),
+                    annotations=[
+                        dict(text=f"<b>{tot_e:,}</b><br>Employees", x=0.5, y=0.5, font_size=13, showarrow=False)
+                    ],
+                )
+                st.plotly_chart(fig_emp_split, use_container_width=True)
+
+            with ev_tbl:
+                view_opt = st.selectbox(
+                    "Show employee list for:",
+                    [
+                        "Not Completed Yet (In Progress + Not Started)",
+                        "All Unique Employees",
+                        "Completed (≥1 Course)",
+                        "In Progress Only",
+                        "Not Started / No Activity",
+                    ],
+                    key="emp_status_list_filter",
+                )
+                if view_opt == "Not Completed Yet (In Progress + Not Started)":
+                    show_emp_df = emp_status_df[emp_status_df["Period Status"] != "Completed (≥1 Course)"]
+                elif view_opt == "All Unique Employees":
+                    show_emp_df = emp_status_df
+                else:
+                    show_emp_df = emp_status_df[emp_status_df["Period Status"] == view_opt]
+
+                st.download_button(
+                    label=f"⬇️ Download Filtered Employee List ({len(show_emp_df):,} employees)",
+                    data=show_emp_df.to_csv(index=False).encode("utf-8"),
+                    file_name="rsp_employee_completion_status.csv",
+                    mime="text/csv",
+                    key="dl_emp_status_csv",
+                )
+                st.dataframe(show_emp_df.head(500).astype(str), use_container_width=True, hide_index=True, height=225)
+                if len(show_emp_df) > 500:
+                    st.caption(f"Showing first 500 of {len(show_emp_df):,} employees. Use the download button above for the complete list.")
+
+        st.divider()
+
     exec_table, exec_totals = compute_monthly_executive_summary(filtered, col_emp_id)
 
     if exec_totals:
